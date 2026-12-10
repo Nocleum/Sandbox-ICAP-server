@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
+from typing import Callable
 from urllib.parse import urlsplit
 
 from .errors import ICAPError, PayloadTooLarge
@@ -11,6 +12,7 @@ from .http_message import (
     HEADER_END,
     HTTPResponseHeaders,
     parse_http_response_headers,
+    replace_content_length,
 )
 from .stream import SocketBuffer
 
@@ -118,31 +120,70 @@ def _parse_encapsulated_offset(value: bytes) -> int:
     return values[1]
 
 
-def read_chunked_body(reader: SocketBuffer, max_body_size: int) -> bytes:
-    """Собрать тело ICAP из chunks; границы chunks не несут смысла."""
+def _get_optional_single_header(
+    headers: list[tuple[bytes, bytes]],
+    name: bytes,
+) -> bytes | None:
+    """Вернуть необязательный заголовок, отклонив повторные значения."""
+    matches = [value for key, value in headers if key == name]
+    if len(matches) > 1:
+        header_name = name.decode("ascii")
+        raise ICAPError(f"at most one {header_name} header is allowed")
+    return matches[0] if matches else None
+
+
+def _parse_preview_limit(value: bytes) -> int:
+    """Проверить десятичное значение ICAP Preview."""
+    if not value or not value.isdigit():
+        raise ICAPError("Preview header must contain a non-negative integer")
+    try:
+        return int(value)
+    except ValueError as exc:
+        raise ICAPError("invalid Preview header value") from exc
+
+
+def _read_chunked_segment(
+    reader: SocketBuffer,
+    max_body_size: int,
+    *,
+    max_segment_size: int | None = None,
+    allow_ieof: bool = False,
+) -> tuple[bytes, bool]:
+    """Прочитать одну chunked-секцию и вернуть тело и признак ieof."""
     chunks: list[bytes] = []
     total = 0
 
     for _ in range(MAX_CHUNKS):
         line = reader.read_line(MAX_CHUNK_LINE_BYTES)
-        if not line or not _HEX_RE.fullmatch(line):
-            # Расширения chunks не поддерживаются в рамках задания.
-            raise ICAPError(
-                "invalid ICAP chunk-size line or unsupported chunk extension"
-            )
+        size_text, separator, extension = line.partition(b";")
+        if not size_text or not _HEX_RE.fullmatch(size_text):
+            raise ICAPError("invalid ICAP chunk-size line")
 
-        size = int(line, 16)
+        size = int(size_text, 16)
+        is_ieof = False
+        if separator:
+            if not (
+                size == 0
+                and allow_ieof
+                and extension.strip().lower() == b"ieof"
+            ):
+                raise ICAPError("unsupported ICAP chunk extension")
+            is_ieof = True
+
         if size == 0:
             # Прочитать необязательные trailer-поля до пустой строки,
             # завершающей секцию trailers. Сервис эти поля не использует.
             trailer_total = 0
             while True:
-                trailer = reader.read_line(MAX_TRAILER_BYTES - trailer_total)
+                remaining = MAX_TRAILER_BYTES - trailer_total
+                if remaining <= 0:
+                    raise PayloadTooLarge("ICAP trailer section is too large")
+                trailer = reader.read_line(remaining)
                 trailer_total += len(trailer) + 2
                 if trailer_total > MAX_TRAILER_BYTES:
                     raise PayloadTooLarge("ICAP trailer section is too large")
                 if not trailer:
-                    return b"".join(chunks)
+                    return b"".join(chunks), is_ieof
                 if b":" not in trailer:
                     raise ICAPError("malformed ICAP trailer field")
 
@@ -150,6 +191,11 @@ def read_chunked_body(reader: SocketBuffer, max_body_size: int) -> bytes:
             raise PayloadTooLarge(
                 "ICAP body exceeds the configured size limit"
             )
+        if (
+            max_segment_size is not None
+            and size > max_segment_size - total
+        ):
+            raise ICAPError("ICAP preview exceeds the advertised limit")
 
         chunk = reader.read_exactly(size)
         if reader.read_exactly(2) != CRLF:
@@ -161,11 +207,18 @@ def read_chunked_body(reader: SocketBuffer, max_body_size: int) -> bytes:
     raise ICAPError("too many ICAP chunks")
 
 
+def read_chunked_body(reader: SocketBuffer, max_body_size: int) -> bytes:
+    """Собрать тело ICAP из chunks; границы chunks не несут смысла."""
+    body, _ = _read_chunked_segment(reader, max_body_size)
+    return body
+
+
 def read_respmod_request(
     reader: SocketBuffer,
     max_body_size: int,
+    on_preview_continue: Callable[[], None] | None = None,
 ) -> ICAPRequest:
-    """Прочитать ограниченный запрос RESPMOD из буферизованного TCP-потока."""
+    """Прочитать RESPMOD, при необходимости запросив продолжение Preview."""
     icap_header_block = reader.read_until(HEADER_END, MAX_ICAP_HEADER_BYTES)
     request_line, icap_headers = _parse_header_lines(
         icap_header_block,
@@ -174,6 +227,7 @@ def read_respmod_request(
     _validate_request_line(request_line)
 
     encapsulated = _get_single_header(icap_headers, b"encapsulated")
+    preview_value = _get_optional_single_header(icap_headers, b"preview")
     http_header_length = _parse_encapsulated_offset(encapsulated)
     http_header_block = reader.read_exactly(http_header_length)
     http_headers = parse_http_response_headers(
@@ -181,7 +235,41 @@ def read_respmod_request(
         max_body_size,
     )
 
-    body = read_chunked_body(reader, max_body_size)
+    if preview_value is None:
+        body = read_chunked_body(reader, max_body_size)
+    else:
+        preview_limit = _parse_preview_limit(preview_value)
+        preview_body, ieof = _read_chunked_segment(
+            reader,
+            max_body_size,
+            max_segment_size=min(
+                preview_limit,
+                http_headers.content_length,
+            ),
+            allow_ieof=True,
+        )
+
+        if ieof and len(preview_body) != http_headers.content_length:
+            raise ICAPError(
+                "Preview ended with ieof before the complete HTTP body"
+            )
+
+        if len(preview_body) < http_headers.content_length and not ieof:
+            if on_preview_continue is None:
+                raise ICAPError("Preview continuation handler is unavailable")
+            on_preview_continue()
+            remaining_limit = (
+                http_headers.content_length - len(preview_body)
+            )
+            remaining_body, _ = _read_chunked_segment(
+                reader,
+                max_body_size - len(preview_body),
+                max_segment_size=remaining_limit,
+            )
+            body = preview_body + remaining_body
+        else:
+            body = preview_body
+
     if len(body) != http_headers.content_length:
         raise ICAPError(
             f"HTTP Content-Length is {http_headers.content_length}, "

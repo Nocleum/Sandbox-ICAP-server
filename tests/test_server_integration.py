@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+import socket
+
 from .helpers import (
     decode_chunks,
+    encode_chunks,
     encrypt_container,
     make_request,
     parse_icap_response,
@@ -188,3 +191,102 @@ def test_malformed_icap_chunk_size_returns_4xx(running_server) -> None:
     assert status.startswith(b"ICAP/1.0 4")
     assert b"istag" in headers
     assert payload == b""
+
+
+def test_preview_requests_continue_and_decrypt_in_same_connection(
+    running_server,
+) -> None:
+    """Проверить обмен 100 Continue и расшифровку полного тела через TCP."""
+    plaintext = b"Preview must not split the ENC1 crypto envelope."
+    encrypted_body = encrypt_container(plaintext)
+    preview_length = 20
+    preview_body = encrypted_body[:preview_length]
+    remaining_body = encrypted_body[preview_length:]
+    http_headers = (
+        b"HTTP/1.1 200 OK\r\n"
+        b"Content-Type: application/octet-stream\r\n"
+        b"X-Keep: exact-value\r\n"
+        + b"Content-Length: "
+        + str(len(encrypted_body)).encode()
+        + b"\r\n\r\n"
+    )
+    request_head = (
+        b"RESPMOD icap://127.0.0.1:1344/decrypt ICAP/1.0\r\n"
+        b"Host: 127.0.0.1\r\n"
+        b"Connection: close\r\n"
+        b"Preview: "
+        + str(preview_length).encode()
+        + b"\r\nEncapsulated: res-hdr=0, res-body="
+        + str(len(http_headers)).encode()
+        + b"\r\n\r\n"
+    )
+
+    with socket.create_connection(running_server, timeout=3.0) as client:
+        client.settimeout(3.0)
+        client.sendall(
+            request_head
+            + http_headers
+            + encode_chunks(preview_body, [3, 5, 8, 4])
+        )
+
+        interim_response = bytearray()
+        while b"\r\n\r\n" not in interim_response:
+            part = client.recv(4096)
+            assert part, "server closed before sending 100 Continue"
+            interim_response.extend(part)
+
+        assert bytes(interim_response) == b"ICAP/1.0 100 Continue\r\n\r\n"
+
+        client.sendall(encode_chunks(remaining_body, [1, 2, 7, 3]))
+        final_response = bytearray()
+        while True:
+            part = client.recv(65536)
+            if not part:
+                break
+            final_response.extend(part)
+
+    status, headers, payload, _ = parse_icap_response(bytes(final_response))
+    assert status == b"ICAP/1.0 200 OK"
+    http_header_block, actual_body = _parse_http(payload, headers)
+    assert actual_body == plaintext
+    assert b"HTTP/1.1 200 OK\r\n" in http_header_block
+    assert b"Content-Type: application/octet-stream\r\n" in http_header_block
+    assert b"X-Keep: exact-value\r\n" in http_header_block
+    assert b"Content-Length: " + str(len(plaintext)).encode() + b"\r\n" in (
+        http_header_block
+    )
+
+
+def test_preview_ieof_processes_complete_body_without_continue(
+    running_server,
+) -> None:
+    """Проверить обработку полного Preview с ieof без 100 Continue."""
+    plaintext = b"complete preview body"
+    encrypted_body = encrypt_container(plaintext)
+    http_headers = (
+        b"HTTP/1.1 200 OK\r\n"
+        b"Content-Type: application/octet-stream\r\n"
+        b"X-Keep: exact-value\r\n"
+        + b"Content-Length: "
+        + str(len(encrypted_body)).encode()
+        + b"\r\n\r\n"
+    )
+    request = (
+        b"RESPMOD icap://127.0.0.1:1344/decrypt ICAP/1.0\r\n"
+        b"Host: 127.0.0.1\r\n"
+        b"Connection: close\r\n"
+        b"Preview: "
+        + str(len(encrypted_body)).encode()
+        + b"\r\nEncapsulated: res-hdr=0, res-body="
+        + str(len(http_headers)).encode()
+        + b"\r\n\r\n"
+        + http_headers
+        + encode_chunks(encrypted_body).removesuffix(b"0\r\n\r\n")
+        + b"0; ieof\r\n\r\n"
+    )
+    response = transact(running_server, request)
+
+    status, headers, payload, _ = parse_icap_response(response)
+    assert status == b"ICAP/1.0 200 OK"
+    _, actual_body = _parse_http(payload, headers)
+    assert actual_body == plaintext

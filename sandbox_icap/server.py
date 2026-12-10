@@ -132,6 +132,9 @@ class ICAPServer:
             request = read_respmod_request(
                 SocketBuffer(connection),
                 self.max_body_size,
+                on_preview_continue=lambda: connection.sendall(
+                    b"ICAP/1.0 100 Continue\r\n\r\n"
+                ),
             )
             response_body = request.body
             response_headers = request.http_headers.header_block

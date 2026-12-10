@@ -22,4 +22,4 @@ def running_server() -> Iterator[tuple[str, int]]:
     finally:
         server.shutdown()
         thread.join(timeout=2.0)
-        assert not thread.is_alive(), "ICAP server thread did not stop"
+        assert not thread.is_alive(), "Поток ICAP-сервера не завершился"

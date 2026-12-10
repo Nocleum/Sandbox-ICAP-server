@@ -1,4 +1,4 @@
-"""Минимальный ICAP-сервер RESPMOD."""
+"""Минимальный ICAP-сервер RESPMOD для тестового задания Sandbox QA."""
 
 from .crypto import TEST_KEY, decrypt_enc1_body
 from .server import ICAPServer

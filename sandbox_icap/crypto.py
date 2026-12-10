@@ -7,7 +7,7 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 from .errors import InvalidContainer
 
-# Тестовый ключ из задания.
+# Тестовый ключ из задания; не использовать в production-среде.
 TEST_KEY = bytes.fromhex(
     "000102030405060708090a0b0c0d0e0f"
     "101112131415161718191a1b1c1d1e1f"
